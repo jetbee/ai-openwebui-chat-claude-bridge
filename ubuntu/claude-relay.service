@@ -1,0 +1,16 @@
+[Unit]
+Description=claude-relay (peer messaging between claude agents)
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/claude-relay
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 -I %h/claude-relay/relay.py
+# bind to the Tailscale address can fail right after boot; retry
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

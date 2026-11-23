@@ -15,12 +15,12 @@ if ($py) {
 }
 
 $here = (Get-Item $PSScriptRoot).FullName
-Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*relay.py*' -and $_.Name -like 'python*' -and $_.CommandLine -like "*$here*" } |
+Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*relay.py*' -and $_.Name -like 'python*' -and $_.CommandLine -like "*$here\relay.py*" } |
   ForEach-Object { & taskkill /PID $_.ProcessId /T /F | Out-Null }
 Start-Sleep 2
 Start-ScheduledTask -TaskName $TaskName
 Start-Sleep 6
-Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*relay.py*' -and $_.Name -like 'python*' -and $_.CommandLine -like "*$here*" } |
+Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*relay.py*' -and $_.Name -like 'python*' -and $_.CommandLine -like "*$here\relay.py*" } |
   ForEach-Object { "PROC $($_.Name) pid=$($_.ProcessId)" }
 $logFile = Join-Path $PSScriptRoot 'relay.log'
 if (Test-Path $logFile) { Get-Content $logFile -Tail 3 }

@@ -10,18 +10,23 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 HOME = os.path.expanduser("~")
+PEER_SEND = os.path.join(HERE, "peer_send.py")
+PEER_PY = "python" if os.name == "nt" else "python3"
+PEER_PREFIX = f'{PEER_PY} -I "{PEER_SEND}" '  # claude が呼ぶコマンドの頭。ここで始まるものだけを自動許可の候補にする
 LOGF = os.path.join(HERE, "relay.log")
 STATE = os.path.join(HERE, "sessions.json")
-CREATE_NO_WINDOW = 0x08000000
+IS_WIN = os.name == "nt"
+CREATE_NO_WINDOW = 0x08000000 if IS_WIN else 0  # Linux では指定できない(0 なら可)
 
 
 def load_cfg():
     cfg = {
         "bind": "127.0.0.1", "port": 8766, "max_sessions": 5, "idle_minutes": 0,
         "model_id": "claude-code-relay", "perm_timeout": 600, "turn_timeout": 1800,
-        "claude": os.path.join(HOME, ".local", "bin", "claude.exe"),
+        "claude": os.path.join(HOME, ".local", "bin", "claude.exe" if IS_WIN else "claude"),
         "workdir": os.path.join(HOME, "work"),
         "claude_model": None,
+        "machine": "", "peers": {},  # peer: このマシンの名前と、他マシンの中継の URL(例 {"dgx": "http://100.x.x.x:8766"})
         "memory_root": os.path.join(HOME, "agent-memory"),
         "project_root": os.path.join(HOME, "agent-project"),
         "api_key_file": os.path.join(HOME, "claude-bridge", "config.json"),
@@ -83,6 +88,7 @@ class Session:
         self.waiters = {}  # 制御要求の応答待ち: request_id -> {"evt", "resp"}
         self.wlock = threading.Lock()  # 標準入力への書き込みを、1行ずつにする
         self.inflight = 0
+        self.peer_out = []  # peer からの依頼に対する応答。次のチャット発言のときに見せる
 
     @property
     def pending_perm(self):
@@ -188,7 +194,7 @@ def system_prompt(sess, mem, proj):
     if mem:
         lines += [
             f"あなたの名前は「{sess.rec['title']}」です。長期の記憶フォルダは {mem} です。",
-            f"- 起動したら、まず {mem}\\MEMORY.md を読んでください。MEMORY.md は索引です。詳細は同じフォルダの別ファイルに書き、索引に1行で追記します。",
+            f"- 起動したら、まず {os.path.join(mem, 'MEMORY.md')} を読んでください。MEMORY.md は索引です。詳細は同じフォルダの別ファイルに書き、索引に1行で追記します。",
             "- 今後も覚えておくべきこと（ユーザーの好み、決定事項、進捗、判断の理由）は、このフォルダに保存してください。コードや履歴から分かること、一時的なことは保存しないでください。",
             "- 秘密情報（パスワード、API キー、トークン）は保存しないでください。",
             "- このフォルダは、マシンを変えても引き継がれます。同じ名前のセッションが同時に2つ動くことはありません。",
@@ -200,9 +206,17 @@ def system_prompt(sess, mem, proj):
         lines.append(f"全エージェント共通のルール・メモが {rules} にあります。起動したら読んでください。")
     lines.append(f"プロジェクトの記録は {CFG['project_root']} の下にあります。")
     if proj:
-        lines.append(f"現在のプロジェクトは「{sess.rec['project']}」（フォルダ: {proj}）です。README.md に目的と現状、tasks.md にタスク、log\\ に作業記録を残してください。")
+        lines.append(f"現在のプロジェクトは「{sess.rec['project']}」（フォルダ: {proj}）です。README.md に目的と現状、tasks.md にタスク、log/ に作業記録を残してください。")
     else:
         lines.append("現在のプロジェクトは未設定です（ユーザーは `!project 名前` で設定できます）。")
+    if CFG.get("peers") and CFG.get("machine"):
+        lines += [
+            f"あなたはマシン「{CFG['machine']}」で動いています。他のマシン（{', '.join(CFG['peers'])}）の claude エージェントには、セッション名を指定してメッセージを送れます。",
+            f"- 送り方（Bash か PowerShell で実行）: {PEER_PREFIX}<マシン名> <セッション名> '本文'",
+            "- 本文は必ず半角のシングルクォート 1 組で囲み、本文の中にシングルクォート（'）を入れないでください（入れると確認が出ます）。",
+            "- 相手からの返事は、あなたへのメッセージとして届きます（先頭に [peer メッセージ] と付きます）。",
+            "- 返事が必要なときだけ送ってください。「了解」「ありがとう」だけの返事は送らないでください（往復が終わらなくなります）。",
+        ]
     lines.append("長い繰り返しの作業では、途中報告のために返事を終えないでください。報告を書いたら、同じ応答の中で、続けてツールを呼んでください。「続けます」と書いたら、そのまま次のツールを呼んでください。返事を終えるのは、全部終わったときと、ユーザーの判断が必要なときだけです。")
     return "\n".join(lines)
 
@@ -317,10 +331,12 @@ def spawn(sess):
     sess.perms = []
     sess.inflight = 0
     sess.proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errf, text=True,
-                                 encoding="utf-8", bufsize=1, cwd=CFG["workdir"], creationflags=CREATE_NO_WINDOW)
+                                 encoding="utf-8", bufsize=1, cwd=CFG["workdir"], creationflags=CREATE_NO_WINDOW,
+                                 env=dict(os.environ, RELAY_SESSION=sess.rec.get("title") or f"s{sess.n}"))
     threading.Thread(target=reader, args=(sess, sess.proc), daemon=True).start()
     if CFG.get("mcp_autoreconnect", True):
         threading.Thread(target=mcp_autoreconnect, args=(sess, sess.proc), daemon=True).start()
+    sess.rec["spawned"] = time.time()  # 起動した時刻。!wake で起こした直後に、janitor が放置と見なして止めないため
     log(f"spawn s{sess.n} pid={sess.proc.pid} resume={sess.rec.get('sid')}")
 
 
@@ -347,6 +363,9 @@ def has_children(sess):
     """claude.exe の下で、実行中のプロセス（バックグラウンドのコマンドなど）があるか"""
     try:
         pid = sess.proc.pid
+        if not IS_WIN:
+            # pgrep -P: 子がいれば終了コード 0、いなければ 1
+            return subprocess.run(["pgrep", "-P", str(pid)], capture_output=True, timeout=15).returncode == 0
         out = subprocess.run(["powershell", "-NoProfile", "-Command",
                               f"(Get-CimInstance Win32_Process -Filter 'ParentProcessId={pid}' | Where-Object Name -ne 'conhost.exe' | Measure-Object).Count"],
                              capture_output=True, text=True, timeout=15, creationflags=CREATE_NO_WINDOW).stdout.strip()
@@ -382,9 +401,14 @@ def auto_allowed(sess, req):
     および「以後も」で許可したツールは、確認なしで許可する"""
     if req.get("tool_name") in (sess.rec.get("allow_tools") or []) and not tool_risky(req.get("tool_name")):
         return True
+    inp = req.get("input") or {}
+    if req.get("tool_name") in SHELL_TOOLS and CFG.get("peers"):
+        cmd = (inp.get("command") or "").strip()
+        # peer_send の呼び出しで、本文が '...'（中にシングルクォートなし）だけのものは、確認なしで許可する
+        if cmd.startswith(PEER_PREFIX) and re.fullmatch(r"[^\s'\"`$;&|<>\\]+ [^\s'\"`$;&|<>\\]+ '[^']*'", cmd[len(PEER_PREFIX):]):
+            return True
     if req.get("tool_name") not in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
         return False
-    inp = req.get("input") or {}
     fp = inp.get("file_path") or inp.get("notebook_path")
     if not fp:
         return False
@@ -735,6 +759,9 @@ def run_turn(sess, text):
             carry = drain_background(sess)
             if carry:
                 yield "【前回以降の出力】\n" + carry + "\n\n---\n\n"
+            if sess.peer_out:
+                po, sess.peer_out = sess.peer_out, []
+                yield "\n\n".join(po) + "\n\n---\n\n"
             if any(not p.get("shown") for p in sess.perms):
                 # バックグラウンドで新しい確認が出ていた。ユーザーはまだ見ていないので、先に見せる
                 yield perm_prompt(sess)
@@ -799,8 +826,10 @@ def run_shell(chat, cmdline):
     if sess and sess.rec.get("ended"):
         return f"このチャットは、セッション s{sess.n} につながっていません（終了済み）。`!resume s{sess.n}` か `!new` を先に実行してください。"
     try:
-        p = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-                            "[Console]::OutputEncoding=[Text.Encoding]::UTF8; " + cmdline],
+        shell_args = (["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                       "[Console]::OutputEncoding=[Text.Encoding]::UTF8; " + cmdline]
+                      if IS_WIN else ["bash", "-c", cmdline])
+        p = subprocess.run(shell_args,
                            capture_output=True, stdin=subprocess.DEVNULL, cwd=CFG["workdir"],
                            timeout=CFG.get("shell_timeout", 60), creationflags=CREATE_NO_WINDOW)
         out = (p.stdout + p.stderr).decode("utf-8", "replace").rstrip()
@@ -1078,11 +1107,75 @@ def janitor():
                     if s.pending_perm and now - s.pending_perm["ts"] > CFG["perm_timeout"]:
                         deny_all(s, "時間切れのため拒否しました")
                         log(f"perm timeout s{s.n}")
-                    elif CFG["idle_minutes"] and not s.pending_perm and now - s.rec.get("last", now) > CFG["idle_minutes"] * 60:
+                    elif CFG["idle_minutes"] and not s.pending_perm and now - max(s.rec.get("last", now), s.rec.get("spawned", 0)) > CFG["idle_minutes"] * 60:
                         log(f"idle suspend s{s.n}")
                         stop_proc(s)
         except Exception as e:
             log(f"janitor error: {e!r}")
+
+
+# ---------------------------------------------------------------- peer
+_peer_hits = {}  # (送信元, 宛先) -> [時刻, ...]
+PEER_RATE = 6  # 同じ送信元から同じ宛先へ、1分あたりの上限
+
+
+def find_session_by_name(name):
+    key = safe_name(name).lower()
+    if not key:
+        return None
+    with glock:
+        c = [s for s in sessions.values() if safe_name(s.rec.get("title")).lower() == key and not s.rec.get("ended")]
+        return max(c, key=lambda s: s.n) if c else None
+
+
+def peer_worker(sess, text, label):
+    out = []
+    try:
+        for piece in run_turn(sess, text):
+            if piece and not isinstance(piece, Prog):
+                out.append(str(piece))
+    except Msg as m:
+        out.append(str(m))
+    except Exception as e:
+        log(f"peer error s{sess.n}: {e!r}")
+        out.append(f"(中継でエラー: {e})")
+    if out:
+        sess.peer_out.append(f"【peer {label} への応答】\n" + clip("".join(out), 4000))
+    log(f"peer done s{sess.n} from={label}")
+
+
+def deliver_peer(body):
+    """他マシンからのメッセージを、名前で指定されたセッションに渡す。(HTTP コード, 応答) を返す"""
+    to = (body.get("to_session") or "").strip()
+    text = (body.get("text") or "").strip()
+    fm, fs = (body.get("from_machine") or "?").strip(), (body.get("from_session") or "?").strip()
+    if not to or not text:
+        return 400, {"error": "to_session と text が必要です"}
+    if len(text) > 20000:
+        return 413, {"error": "本文が長すぎます(20000 文字まで)"}
+    sess = find_session_by_name(to)
+    if sess is None:
+        return 404, {"error": f"セッション「{to}」はありません(!name で名前を付けたものだけ宛先にできます)"}
+    now = time.time()
+    with glock:
+        hits = [t for t in _peer_hits.get((fm, fs, to), []) if now - t < 60]
+        if len(hits) >= PEER_RATE:
+            return 429, {"error": f"送りすぎです(同じ宛先へ 1 分に {PEER_RATE} 通まで)"}
+        hits.append(now)
+        _peer_hits[(fm, fs, to)] = hits
+    if sess.perms:
+        return 409, {"error": f"セッション「{to}」は、ユーザーの確認待ちです。あとで送ってください"}
+    try:
+        ensure_running(sess)
+    except Msg as m:
+        return 503, {"error": str(m)}
+    label = f"{fs}@{fm}"
+    me = CFG.get("machine") or "?"
+    msg = (f"[peer メッセージ: {label} から、あなた({sess.rec.get('title')}@{me})へ]\n{text}\n\n"
+           f"（返事が必要なときだけ、次の形で送ってください: {PEER_PREFIX}{fm} {fs} '本文'）")
+    log(f"peer in s{sess.n} from={label} len={len(text)}")
+    threading.Thread(target=peer_worker, args=(sess, msg, label), daemon=True).start()
+    return 202, {"status": "queued", "to_session": sess.rec.get("title"), "id": uuid.uuid4().hex[:12]}
 
 
 # ---------------------------------------------------------------- HTTP
@@ -1117,6 +1210,13 @@ class H(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self._auth():
             return
+        if self.path.rstrip("/") == "/v1/peer/send":
+            try:
+                pb = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+            except Exception:
+                return self._json(400, {"error": "JSON が読めません"})
+            code, obj = deliver_peer(pb)
+            return self._json(code, obj)
         if self.path.rstrip("/") not in ("/v1/chat/completions", "/chat/completions"):
             return self._json(404, {"error": {"message": "not found"}})
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")

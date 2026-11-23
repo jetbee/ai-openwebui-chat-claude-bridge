@@ -4,7 +4,7 @@
 #        within the last 25 seconds.
 $all = Get-CimInstance Win32_Process
 $here = (Get-Item $PSScriptRoot).FullName
-$relay = @($all | Where-Object { $_.Name -like 'python*' -and $_.CommandLine -like '*relay.py*' -and $_.CommandLine -like "*$here*" })
+$relay = @($all | Where-Object { $_.Name -like 'python*' -and $_.CommandLine -like '*relay.py*' -and $_.CommandLine -like "*$here\relay.py*" })
 if (-not $relay.Count) { "DOWN (relay not running)"; exit 0 }
 
 function Descendants($id) {

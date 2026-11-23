@@ -6,6 +6,8 @@
   "idle_minutes": 0,
   "model_id": "claude-code-relay",
   "allow_shell": false,
+  "machine": "",
+  "peers": {},
   "memory_root": "C:\\Users\\you\\agent-memory",
   "project_root": "C:\\Users\\you\\agent-project"
 }

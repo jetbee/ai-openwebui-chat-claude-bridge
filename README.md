@@ -180,6 +180,26 @@ Changing `config.json` requires a restart to take effect.
 - Switching models mid-chat in Open WebUI isn't visible to Claude Code.
 - There's no way to push a message into an *already-rendered* chat from outside a live request — background output is only shown when the next real message triggers a new turn. If you need the opposite (an agent noticing a background event and proactively surfacing it), you'll need to build on top of this, e.g. by having the relay call back into Open WebUI's own completions API for that chat, instead of waiting for the user.
 
+## 10. Messaging between machines ("peers")
+
+Several relays (for example one on Windows and others on Ubuntu) can pass messages between the Claude Code agents they run. This does not use Claude's Remote Control; the relays deliver the messages themselves.
+
+- Run a relay on each machine and give them **the same `api_key`**. In each `config.json`, set `machine` (this machine's name) and `peers` (the other machines' relay URLs):
+
+  ```json
+  "machine": "sf7",
+  "peers": { "dgx": "http://100.x.x.x:8766", "p50": "http://100.y.y.y:8766" }
+  ```
+- An agent sends with `python peer_send.py <machine> <session-name> '<text>'` (the relay tells each agent how, in its system prompt). The target is the session name set with `!name`. You can simply ask an agent "tell the `wr-dgx-hq` session on dgx ...".
+- The receiving relay wakes the session if it is stopped (it resumes the same conversation) and delivers `[peer message: <session>@<machine> ...]` as the next user message. The reply travels the same way.
+- `POST /v1/peer/send` is the receiving endpoint (same Bearer `api_key`). It returns `202` when queued, `404` for an unknown session (an ended session is not a target), `409` if the session is waiting for the user's confirmation, `429` if one sender sends more than 6 messages a minute to the same session, `503` if the session limit is reached.
+- A `peer_send.py` call whose text is a single `'...'` string with no `'` inside is allowed without a confirmation prompt; anything else asks as usual.
+- Network: bind each relay to a private address (for example Tailscale) and allow only the other machines in the firewall. Because all relays share one key, treat it like a password.
+
+### Running on Linux
+
+`relay.py` runs on Linux as is (standard library only; `claude` is looked up at `~/.local/bin/claude`). `ubuntu/install-service.sh` installs `ubuntu/claude-relay.service` as a systemd **user** service and enables lingering, so it keeps running after logout. Run it from a terminal (it uses `sudo` once): `ssh -t host "bash ~/claude-relay/install-service.sh"`. For auto permission mode, set `"permissions": {"defaultMode": "auto"}` in `~/.claude/settings.json`; otherwise a message that arrives while nobody can answer a confirmation will wait.
+
 ---
 
 ## License
