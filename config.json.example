@@ -1,0 +1,11 @@
+{
+  "bind": "127.0.0.1",
+  "port": 8766,
+  "api_key": "choose-a-long-random-string-here",
+  "max_sessions": 5,
+  "idle_minutes": 0,
+  "model_id": "claude-code-relay",
+  "allow_shell": false,
+  "memory_root": "C:\\Users\\you\\agent-memory",
+  "project_root": "C:\\Users\\you\\agent-project"
+}

@@ -1,0 +1,7 @@
+config.json
+maint-config.json
+relay.log
+*.err
+sessions.json
+*.tmp
+__pycache__/

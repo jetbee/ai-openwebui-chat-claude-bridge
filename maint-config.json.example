@@ -1,0 +1,7 @@
+{
+  "api_key": "same-or-different-key-than-production",
+  "port": 8767,
+  "model_id": "claude-code-relay-maint",
+  "max_sessions": 2,
+  "workdir": "C:\\Users\\you\\claude-relay"
+}
