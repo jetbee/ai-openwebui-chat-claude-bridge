@@ -162,7 +162,7 @@ Only keys present in `config.json` override the defaults below.
 | `workdir` | `~/work` | working directory for spawned Claude Code processes |
 | `claude` | `~/.local/bin/claude.exe` | path to the Claude Code binary |
 | `api_key` | — | the bearer token clients must send. Can also be supplied via `api_key_file` (a separate JSON file with `{"api_key": "..."}`) if you want to share one key file across multiple tools |
-| `owui_base_url` | unset | Open WebUI's own URL (e.g. `http://your-host:3000`), used by `push_to_chat` (section 8a) |
+| `owui_base_url` | unset | Open WebUI's own URL (e.g. `http://your-host:3000`), used by `push_to_chat` (section 7a) |
 | `owui_api_key` | unset | an Open WebUI **personal** API key (Settings → Account → API Keys in Open WebUI), separate from this relay's own `api_key`. Required by `push_to_chat` |
 
 Changing `config.json` requires a restart to take effect.
