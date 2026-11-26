@@ -6,7 +6,8 @@ A relay server that lets [Open WebUI](https://github.com/open-webui/open-webui) 
 
 - Open WebUI sees it as a normal OpenAI-compatible model.
 - Internally, each Open WebUI chat (identified by the `X-OpenWebUI-Chat-Id` header) is mapped to its own Claude Code session, kept alive with `--input-format stream-json`. This means the conversation, background tool calls, permission prompts, and subagents all persist between turns instead of being thrown away after every reply.
-- Permission prompts (file writes, shell commands, etc.) are surfaced back into the chat as plain text questions ("yes"/"no"), so you can approve or deny tool use from inside Open WebUI itself.
+- Permission prompts (file writes, shell commands, etc.) are surfaced back into the chat as plain text questions ("yes"/"no"), so you can approve or deny tool use from inside Open WebUI itself. For tools that don't have a plain `command`/`file_path`/`description` to show (most MCP tools), the raw input is pretty-printed JSON instead of a single unreadable line; `AskUserQuestion` confirmations specifically are rendered as the actual question text and option list, not JSON at all.
+- Image attachments in a chat message are forwarded to Claude Code as real image content (converted from Open WebUI's `image_url`/base64-data-URI format), not silently dropped.
 
 This is a personal/small-team tool, not a polished product. It is meant to be read, forked, and adapted — not installed as a black box.
 
@@ -100,6 +101,7 @@ Type these as a plain message in the Open WebUI chat connected to this model. No
 | `!new` | start a fresh session for this chat |
 | `!mcp` / `!mcp reconnect [name]` | MCP connector status / reconnect |
 | `!restart` | restart this chat's Claude Code process only (not the relay), resuming the same conversation |
+| `!model NAME` | override which model this chat's Claude Code process uses (e.g. `opus`, `sonnet` — aliases always resolve to the latest version). `!model` alone shows the current value plus the alias list; `!model default` clears the override back to the global `claude_model` config. Pinning an exact version string (rather than an alias) requires asking the session itself for its precise model ID first. Takes effect on the next message (restarts the process, same as `!name`/`!project`) |
 | `!verbose full\|brief\|quiet` | how much tool-call progress to show (in Open WebUI's collapsible "reasoning" section) |
 | `!/xxx` | forward `/xxx` to Claude Code (e.g. `!/context`) |
 | `!!command` | run a PowerShell command directly on the host, bypassing Claude Code entirely. The command and its output are shown in the chat **and** prepended to the next real message, so Claude knows what you ran. Gated by `allow_shell` in config — **anyone holding the API key can run arbitrary commands on the host if this is on**. Off by default. |
@@ -160,8 +162,22 @@ Only keys present in `config.json` override the defaults below.
 | `workdir` | `~/work` | working directory for spawned Claude Code processes |
 | `claude` | `~/.local/bin/claude.exe` | path to the Claude Code binary |
 | `api_key` | — | the bearer token clients must send. Can also be supplied via `api_key_file` (a separate JSON file with `{"api_key": "..."}`) if you want to share one key file across multiple tools |
+| `owui_base_url` | unset | Open WebUI's own URL (e.g. `http://your-host:3000`), used by `push_to_chat` (section 8a) |
+| `owui_api_key` | unset | an Open WebUI **personal** API key (Settings → Account → API Keys in Open WebUI), separate from this relay's own `api_key`. Required by `push_to_chat` |
 
 Changing `config.json` requires a restart to take effect.
+
+---
+
+## 7a. Proactively pushing into a chat (`push_to_chat`)
+
+Normally, anything that finishes after a turn has already ended (a background shell command, a subagent, a peer message — see section 10) only shows up when the *next* real message triggers a new turn (prefixed `【previous output】`/similar). If `owui_base_url` and `owui_api_key` are set, the relay can instead push it proactively:
+
+- It calls Open WebUI's own `POST /api/chat/completions` for that chat, with `chat_id` + a fresh `session_id`. Open WebUI treats this as a request to run in the background: it returns immediately (`{"status": true, "task_ids": [...]}`), generates the reply asynchronously (by calling back into this relay's own `/v1/chat/completions`, as usual), and pushes the result to any of that user's open browser tabs over its own Socket.IO connection — no new relay-side push/socket code needed.
+- Getting this right requires more than just `chat_id`: you first `GET /api/v1/chats/{chat_id}` to read the current `history.currentId`, then include a `user_message` object (`id`/`parentId`/`childrenIds`) in the POST body. Omitting it gets a `409 Conflict` from Open WebUI.
+- Two callers use this: `janitor()` (the relay's periodic housekeeping loop, for ordinary background output — it only acts on a session once it can acquire that session's turn-lock without blocking, so it never races a real in-progress turn) and peer message delivery (section 10).
+- **Known caveat, not a bug**: this works by submitting a new message with `role: "user"` to trigger Open WebUI's completion flow — there is no Open WebUI API for a bot/model to post unprompted without that attribution. So the pushed trigger text displays in the chat UI as if you had typed it yourself. Word it so that's obviously not the case (e.g. a bracketed `【...】` prefix), and don't rely on this when the message absolutely must not look user-authored — for that, see `ai-openwebui-bot-claude-bridge`, the companion project that posts into an Open WebUI *channel* instead (a genuinely bot-authored, publish/subscribe-style surface, not a request/response chat completion).
+- If it's not configured, or the call fails for any reason (Open WebUI unreachable, bad key, stale `chat_id`), the relay logs it and silently falls back to the old behavior — never an error shown to the user, never retried aggressively.
 
 ---
 
@@ -178,7 +194,7 @@ Changing `config.json` requires a restart to take effect.
 - If a background tool call (something Claude Code kept running after a turn ended) finishes and a new message arrives at the same time, the two replies can interleave oddly in the chat.
 - Editing and regenerating an earlier message in Open WebUI doesn't rewind Claude Code's own conversation — only the latest message is actually sent.
 - Switching models mid-chat in Open WebUI isn't visible to Claude Code.
-- There's no way to push a message into an *already-rendered* chat from outside a live request — background output is only shown when the next real message triggers a new turn. If you need the opposite (an agent noticing a background event and proactively surfacing it), you'll need to build on top of this, e.g. by having the relay call back into Open WebUI's own completions API for that chat, instead of waiting for the user.
+- Pushing into an already-open chat (section 7a) always shows up as if you'd typed it — Open WebUI has no concept of an unprompted, bot-authored message in a regular chat (only in its separate "channels" feature; see `ai-openwebui-bot-claude-bridge`).
 
 ## 10. Messaging between machines ("peers")
 
@@ -191,10 +207,10 @@ Several relays (for example one on Windows and others on Ubuntu) can pass messag
   "peers": { "dgx": "http://100.x.x.x:8766", "p50": "http://100.y.y.y:8766" }
   ```
 - An agent sends with `python peer_send.py <machine> <session-name> '<text>'` (the relay tells each agent how, in its system prompt). The target is the session name set with `!name`. You can simply ask an agent "tell the `wr-dgx-hq` session on dgx ...".
-- The receiving relay wakes the session if it is stopped (it resumes the same conversation) and delivers `[peer message: <session>@<machine> ...]` as the next user message. The reply travels the same way.
+- The receiving relay wakes the session if it is stopped (it resumes the same conversation) and delivers `[peer message: <session>@<machine> ...]`. If `push_to_chat` (section 7a) is configured, it's pushed live into the session's own chat; otherwise it's queued and shown as part of the next real message to that chat. Either way, the relay never runs the turn twice. The reply travels the same way.
 - `POST /v1/peer/send` is the receiving endpoint (same Bearer `api_key`). It returns `202` when queued, `404` for an unknown session (an ended session is not a target), `409` if the session is waiting for the user's confirmation, `429` if one sender sends more than 6 messages a minute to the same session, `503` if the session limit is reached.
 - A `peer_send.py` call whose text is a single `'...'` string with no `'` inside is allowed without a confirmation prompt; anything else asks as usual.
-- Network: bind each relay to a private address (for example Tailscale) and allow only the other machines in the firewall. Because all relays share one key, treat it like a password.
+- Network: bind each relay to a private address (for example Tailscale) and allow only the other machines in the firewall. Because all relays share one key, treat it like a password — there's no way to revoke just one peer's access without rotating the key everywhere.
 
 ### Running on Linux
 

@@ -5,7 +5,7 @@
 - 権限確認はチャットに文章で聞く（はい / いいえ）
 - バックグラウンド処理の出力は、次の発言のときにまとめて返す
 """
-import hashlib, json, os, queue, subprocess, sys, threading, time, uuid
+import hashlib, json, os, queue, subprocess, sys, threading, time, urllib.error, urllib.request, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -16,7 +16,7 @@ PEER_PREFIX = f'{PEER_PY} -I "{PEER_SEND}" '  # claude が呼ぶコマンドの�
 LOGF = os.path.join(HERE, "relay.log")
 STATE = os.path.join(HERE, "sessions.json")
 IS_WIN = os.name == "nt"
-CREATE_NO_WINDOW = 0x08000000 if IS_WIN else 0  # Linux では指定できない(0 なら可)
+CREATE_NO_WINDOW = 0x08000000 if IS_WIN else 0  # Linux では指定できない（0 なら可）
 
 
 def load_cfg():
@@ -26,7 +26,7 @@ def load_cfg():
         "claude": os.path.join(HOME, ".local", "bin", "claude.exe" if IS_WIN else "claude"),
         "workdir": os.path.join(HOME, "work"),
         "claude_model": None,
-        "machine": "", "peers": {},  # peer: このマシンの名前と、他マシンの中継の URL(例 {"dgx": "http://100.x.x.x:8766"})
+        "machine": "", "peers": {},  # peer: このマシンの名前と、他マシンの中継の URL（例 {"dgx": "http://100.x.x.x:8766"}）
         "memory_root": os.path.join(HOME, "agent-memory"),
         "project_root": os.path.join(HOME, "agent-project"),
         "api_key_file": os.path.join(HOME, "claude-bridge", "config.json"),
@@ -70,6 +70,21 @@ def text_of(content):
     if isinstance(content, list):
         return "\n".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text")
     return ""
+
+
+def images_of(content):
+    """Open WebUI の画像添付（image_url、data URI）を、Claude Code 向けの画像ブロックに変える"""
+    if not isinstance(content, list):
+        return []
+    out = []
+    for p in content:
+        if not isinstance(p, dict) or p.get("type") != "image_url":
+            continue
+        url = (p.get("image_url") or {}).get("url") or ""
+        m = re.match(r"data:(image/[\w.+-]+);base64,(.+)", url, re.S)
+        if m:
+            out.append({"type": "image", "source": {"type": "base64", "media_type": m.group(1), "data": m.group(2)}})
+    return out
 
 
 def fmt_time(ts):
@@ -213,7 +228,7 @@ def system_prompt(sess, mem, proj):
         lines += [
             f"あなたはマシン「{CFG['machine']}」で動いています。他のマシン（{', '.join(CFG['peers'])}）の claude エージェントには、セッション名を指定してメッセージを送れます。",
             f"- 送り方（Bash か PowerShell で実行）: {PEER_PREFIX}<マシン名> <セッション名> '本文'",
-            "- 本文は必ず半角のシングルクォート 1 組で囲み、本文の中にシングルクォート（'）を入れないでください（入れると確認が出ます）。",
+            "- 本文は必ず半角のシングルクォート1組で囲み、本文の中にシングルクォート（'）を入れないでください（入れると確認が出ます）。",
             "- 相手からの返事は、あなたへのメッセージとして届きます（先頭に [peer メッセージ] と付きます）。",
             "- 返事が必要なときだけ送ってください。「了解」「ありがとう」だけの返事は送らないでください（往復が終わらなくなります）。",
         ]
@@ -315,8 +330,9 @@ def spawn(sess):
     os.makedirs(CFG["workdir"], exist_ok=True)
     args = [CFG["claude"], "-p", "--input-format", "stream-json", "--output-format", "stream-json",
             "--verbose", "--include-partial-messages", "--permission-prompt-tool", "stdio"]
-    if CFG.get("claude_model"):
-        args += ["--model", CFG["claude_model"]]
+    model = sess.rec.get("claude_model") or CFG.get("claude_model")
+    if model:
+        args += ["--model", model]
     args += ["--name", sess.rec.get("title") or f"s{sess.n}"]
     mem = ensure_mem(sess)
     proj = ensure_project(sess)
@@ -427,8 +443,9 @@ def send_json(sess, obj):
         sess.proc.stdin.flush()
 
 
-def send_user(sess, text):
-    send_json(sess, {"type": "user", "message": {"role": "user", "content": text}})
+def send_user(sess, text, imgs=None):
+    content = ([{"type": "text", "text": text}] + imgs) if imgs else text
+    send_json(sess, {"type": "user", "message": {"role": "user", "content": content}})
     sess.inflight += 1
 
 
@@ -477,6 +494,29 @@ def short(v, n=160):
     return s if len(s) <= n else s[:n] + "…"
 
 
+def fmt_perm_item(req):
+    """1件の確認を、ツールの種類に応じて読みやすい文章にする"""
+    tool, inp = req.get("tool_name"), req.get("input", {})
+    if tool == "AskUserQuestion":
+        lines = []
+        for q in inp.get("questions") or []:
+            lines.append(f"質問: {q.get('question', '')}")
+            opts = q.get("options") or []
+            if opts:
+                lines.append("選択肢:")
+                for o in opts:
+                    d = f"（{o['description']}）" if o.get("description") else ""
+                    lines.append(f"- {o.get('label', '')}{d}")
+        return f"`{tool}`\n" + "\n".join(lines) + "\n"
+    cmd = inp.get("command") or inp.get("file_path") or inp.get("description")
+    if cmd is None:
+        cmd = json.dumps(inp, ensure_ascii=False, indent=2)
+        cmd = cmd if len(cmd) <= 1200 else cmd[:1200] + "…"  # short() は改行を消してしまうので使わない
+    else:
+        cmd = short(cmd, 600)
+    return f"`{tool}`\n```\n{cmd}\n```\n"
+
+
 def perm_prompt(sess):
     """確認待ちを、まとめて1つの文章にする"""
     items = sess.perms
@@ -486,11 +526,8 @@ def perm_prompt(sess):
             if len(items) > 1 else "\n\n**確認:** Claude Code が次を実行しようとしています。\n")
     body = []
     for i, it in enumerate(items, 1):
-        req = it["req"]
-        inp = req.get("input", {})
-        cmd = inp.get("command") or inp.get("file_path") or inp.get("description") or json.dumps(inp, ensure_ascii=False)
         no = f"{i}. " if len(items) > 1 else ""
-        body.append(f"{no}`{req.get('tool_name')}`\n```\n{short(cmd, 600)}\n```\n")
+        body.append(no + fmt_perm_item(it["req"]))
     tail = ("\n返事のしかた: 「はい」で全部許可、「いいえ」で全部拒否"
             + ("、「はい 1 3」で1と3だけ許可（残りは拒否）" if len(items) > 1 else "")
             + "。「はい、以後も」で、同じツールを今後は確認なしにします（シェル、削除・送信・作成・更新などは除く）。"
@@ -746,7 +783,7 @@ def classify(text):
     return None
 
 
-def run_turn(sess, text):
+def run_turn(sess, text, imgs=None):
     with sess.tlock:
         sess.busy = True
         try:
@@ -781,7 +818,7 @@ def run_turn(sess, text):
             if notes:
                 text = "\n\n".join(notes) + "\n\n[ここから、ユーザーの発言]\n" + text
                 sess.rec["notes"] = []
-            send_user(sess, text)
+            send_user(sess, text, imgs)
             yield from pump(sess)
         finally:
             sess.busy = False
@@ -803,6 +840,7 @@ HELP = """使えるコマンド:
 - `!project 名前` : 現在のプロジェクトを設定する（agent-project\\名前、なければ作る）。`!project` だけで表示、`!projects` で一覧
 - `!mcp` : MCP（Slack、Microsoft 365 など）の接続状態。`!mcp reconnect [名前]` で、接続中でないものをつなぎ直す。`!/mcp` も同じ
 - `!restart` : このチャットの Claude プロセスを止める。次の発言で、同じ会話を引き継いで起動し直す（settings・MCP・記憶フォルダを読み直す）。作業中は不可
+- `!model 名前` : このチャットのモデルを指定する（例: `opus`、`sonnet`）。`!model` だけで現在の設定を表示、`!model 既定` で全体設定に戻す。次の発言で再起動して反映
 - `!verbose full|brief|quiet` : ツールの実行の経過の表示（折りたたみの「思考」欄）。full=引数つき、brief=短く回数にまとめる（既定）、quiet=出さない
 - `!/xxx` : Claude Code に `/xxx` を送る
 - `!!コマンド` : 作業フォルダでシェル（PowerShell）を直接実行する。Claude は呼ばない。
@@ -927,6 +965,26 @@ def handle_command(chat, text):
         log(f"restart s{s.n}")
         return (f"s{s.n} のプロセスを止めました。次の発言で、同じ会話を引き継いで再起動します"
                 "（設定ファイル・MCP・記憶フォルダが読み直されます）。")
+    if cmd == "!model":
+        s = session_of_chat(chat)
+        arg = text.strip()[len("!model"):].strip()
+        if not arg:
+            cur = (s.rec.get("claude_model") if s else None) or CFG.get("claude_model") or "(既定)"
+            return (f"このチャットのモデル: {cur}\n"
+                    "ふだんはエイリアス（常に最新版）で十分です: `opus` / `sonnet` / `haiku` / `fable`\n"
+                    "特定のバージョンに固定したいときだけ、そのチャットに「正確なモデルIDを教えて」と聞いてから、その名前を指定してください。\n"
+                    "使い方: `!model 名前`。`!model 既定` で、全体設定（config.json の claude_model、無指定なら Claude Code の既定）に戻します。")
+        if s is None:
+            s = new_session(chat)
+        s.rec["claude_model"] = None if arg in ("既定", "default") else arg
+        save_state()
+        restarted = False
+        if s.alive() and not s.busy and not s.pending_perm and not s.rec.get("ended"):
+            stop_proc(s)  # モデルは起動時に決まるので、次の発言で再起動する
+            restarted = True
+        shown = s.rec["claude_model"] or CFG.get("claude_model") or "(既定)"
+        return (f"このチャットのモデルを「{shown}」にしました。"
+                + ("次の発言で再起動します（会話は残ります）。" if restarted else "次の発言で反映されます。"))
     if cmd == "!verbose":
         s = session_of_chat(chat)
         arg = (args[0].lower() if args else "")
@@ -1041,7 +1099,7 @@ def handle_command(chat, text):
         new_session(chat)
         return "新しいセッションを用意しました。次の発言で起動します。"
     import difflib
-    near = difflib.get_close_matches(cmd, ["!help", "!list", "!list-all", "!end", "!resume", "!wake", "!new", "!name", "!project", "!projects", "!verbose", "!mcp", "!restart"], n=1, cutoff=0.5)
+    near = difflib.get_close_matches(cmd, ["!help", "!list", "!list-all", "!end", "!resume", "!wake", "!new", "!name", "!project", "!projects", "!model", "!verbose", "!mcp", "!restart"], n=1, cutoff=0.5)
     hint = f"もしかして `{near[0]}` ですか？ " if near else ""
     return f"`{cmd}` というコマンドはありません。{hint}`!help` で一覧を見られます。"
 
@@ -1060,6 +1118,7 @@ def run_task(prompt):
 # ---------------------------------------------------------------- chat entry
 def reply_stream(chat, messages):
     last = text_of(messages[-1].get("content")) if messages else ""
+    imgs = images_of(messages[-1].get("content")) if messages else []
     s = last.strip()
     if s.lower().startswith("!/mcp"):  # /mcp は対話専用なので、中継の `!mcp` に置き換える
         s = "!mcp" + s[5:]
@@ -1089,12 +1148,52 @@ def reply_stream(chat, messages):
         yield f"このチャットは、セッション s{sess.n} につながっていません（終了済み）。`!resume s{sess.n}` でつなぎ直すか、`!new` で新しく始めてください。"
         return
     try:
-        yield from run_turn(sess, last)
+        yield from run_turn(sess, last, imgs)
     except Msg as m:
         yield str(m)
     except Exception as e:
         log(f"error: {e!r}")
         yield f"(中継でエラー: {e})"
+
+
+def owui_req(method, path, body=None):
+    base, key = CFG.get("owui_base_url"), CFG.get("owui_api_key")
+    data = json.dumps(body, ensure_ascii=False).encode() if body is not None else None
+    req = urllib.request.Request(
+        base.rstrip("/") + path, data=data, method=method,
+        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        return json.loads(resp.read().decode("utf-8", "replace") or "{}")
+
+
+def push_to_chat(sess, text):
+    """離席中でも画面に出るよう、Open WebUI 自身の /api/chat/completions を
+    chat_id + session_id つきで呼ぶ（非同期モード）。Open WebUI が裏で、
+    うちの既存の /v1/chat/completions を呼び返して返事を作り、
+    できた結果を Open WebUI 自身の仕組みで画面へ届ける。失敗しても黙って諦める
+    （次の発言でまとめて出す、既存の動きへ静かに後退する）。"""
+    chat = sess.rec.get("chat")
+    if not CFG.get("owui_base_url") or not CFG.get("owui_api_key") or not chat:
+        return False
+    try:
+        got = owui_req("GET", f"/api/v1/chats/{chat}")
+        cur = got.get("chat", {}).get("history", {}).get("currentId")
+        user_message = {"id": uuid.uuid4().hex, "role": "user", "content": text,
+                        "parentId": cur, "childrenIds": []}
+        owui_req("POST", "/api/chat/completions", {
+            "chat_id": chat,
+            "id": uuid.uuid4().hex,
+            "session_id": uuid.uuid4().hex,
+            "model": CFG["model_id"],
+            "messages": [{"role": "user", "content": text}],
+            "user_message": user_message,
+        })
+        log(f"push-to-chat chat={chat[:8]} ok")
+        return True
+    except Exception as e:
+        log(f"push-to-chat chat={chat[:8]} failed: {e!r}")
+        return False
 
 
 def janitor():
@@ -1110,6 +1209,17 @@ def janitor():
                     elif CFG["idle_minutes"] and not s.pending_perm and now - max(s.rec.get("last", now), s.rec.get("spawned", 0)) > CFG["idle_minutes"] * 60:
                         log(f"idle suspend s{s.n}")
                         stop_proc(s)
+                    elif CFG.get("owui_base_url") and s.tlock.acquire(blocking=False):
+                        try:
+                            carry = drain_background(s)
+                        finally:
+                            s.tlock.release()
+                        if carry:
+                            msg = (f"【バックグラウンドで、前回の発言のあとに、この出力がありました】\n{carry}\n\n"
+                                   "（続きが必要なら続けてください。特になければ、短く状況だけ報告してください）")
+                            if not push_to_chat(s, msg):
+                                s.peer_out.append("【前回以降の出力】\n" + carry)
+                            log(f"janitor push s{s.n} len={len(carry)}")
         except Exception as e:
             log(f"janitor error: {e!r}")
 
@@ -1145,22 +1255,22 @@ def peer_worker(sess, text, label):
 
 
 def deliver_peer(body):
-    """他マシンからのメッセージを、名前で指定されたセッションに渡す。(HTTP コード, 応答) を返す"""
+    """他マシンからのメッセージを、名前で指定されたセッションに渡す。（HTTP コード, 応答）を返す"""
     to = (body.get("to_session") or "").strip()
     text = (body.get("text") or "").strip()
     fm, fs = (body.get("from_machine") or "?").strip(), (body.get("from_session") or "?").strip()
     if not to or not text:
         return 400, {"error": "to_session と text が必要です"}
     if len(text) > 20000:
-        return 413, {"error": "本文が長すぎます(20000 文字まで)"}
+        return 413, {"error": "本文が長すぎます（20000 文字まで）"}
     sess = find_session_by_name(to)
     if sess is None:
-        return 404, {"error": f"セッション「{to}」はありません(!name で名前を付けたものだけ宛先にできます)"}
+        return 404, {"error": f"セッション「{to}」はありません（!name で名前を付けたものだけ宛先にできます）"}
     now = time.time()
     with glock:
         hits = [t for t in _peer_hits.get((fm, fs, to), []) if now - t < 60]
         if len(hits) >= PEER_RATE:
-            return 429, {"error": f"送りすぎです(同じ宛先へ 1 分に {PEER_RATE} 通まで)"}
+            return 429, {"error": f"送りすぎです（同じ宛先へ1分に {PEER_RATE} 通まで）"}
         hits.append(now)
         _peer_hits[(fm, fs, to)] = hits
     if sess.perms:
@@ -1171,10 +1281,13 @@ def deliver_peer(body):
         return 503, {"error": str(m)}
     label = f"{fs}@{fm}"
     me = CFG.get("machine") or "?"
-    msg = (f"[peer メッセージ: {label} から、あなた({sess.rec.get('title')}@{me})へ]\n{text}\n\n"
+    msg = (f"[peer メッセージ: {label} から、あなた（{sess.rec.get('title')}@{me}）へ]\n{text}\n\n"
            f"（返事が必要なときだけ、次の形で送ってください: {PEER_PREFIX}{fm} {fs} '本文'）")
     log(f"peer in s{sess.n} from={label} len={len(text)}")
-    threading.Thread(target=peer_worker, args=(sess, msg, label), daemon=True).start()
+    # push_to_chat が使えれば、Open WebUI 自身の仕組みで処理・表示まで任せる（二重処理を避けるため、
+    # ここでは run_turn を直接呼ばない）。使えない（未設定・失敗）ときだけ、ローカルで処理して次の発言に回す
+    if not push_to_chat(sess, msg):
+        threading.Thread(target=peer_worker, args=(sess, msg, label), daemon=True).start()
     return 202, {"status": "queued", "to_session": sess.rec.get("title"), "id": uuid.uuid4().hex[:12]}
 
 

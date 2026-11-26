@@ -8,6 +8,8 @@
   "allow_shell": false,
   "machine": "",
   "peers": {},
+  "owui_base_url": "http://your-openwebui-host:3000",
+  "owui_api_key": "your-openwebui-personal-api-key",
   "memory_root": "C:\\Users\\you\\agent-memory",
   "project_root": "C:\\Users\\you\\agent-project"
 }
